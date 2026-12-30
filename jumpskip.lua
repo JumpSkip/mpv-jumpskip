@@ -2255,9 +2255,18 @@ local function validate_submission_data(data)
 end
 
 local function interpret_submission_error(http_code, err, provider)
+    if type(err) == 'table' then
+        err = table.concat({ tostring(err.code or ""), tostring(err.message or err.error or "") }, " ")
+    end
+    local detail = tostring(err or "")
     if http_code and http_code > 0 then
         if http_code == 401 or http_code == 403 then
             return string.format("%s: Invalid API key (HTTP %d)", provider, http_code)
+        elseif http_code == 402 then
+            if detail:find("DEPLOYMENT_DISABLED", 1, true) then
+                return string.format("%s: Service temporarily unavailable (HTTP 402: deployment disabled upstream)", provider)
+            end
+            return string.format("%s: Payment or service required (HTTP 402): %s", provider, detail)
         elseif http_code == 400 or http_code == 422 then
             return string.format("%s: Validation error (HTTP %d): %s", provider, http_code, tostring(err or ""))
         elseif http_code == 409 then
@@ -2427,7 +2436,7 @@ local function submit_to_skipdb(media_info, submission_data, callback)
     
     local headers = build_auth_header(user_opts.skipdb_api_key, "Authorization: Bearer ")
     local url = "https://api.skipdb.tv/api/segments"
-    
+
     async_http_post(url, headers, body, user_opts.request_timeout, function(success, data, err, http_code)
         finish_submission('SkipDB', success, data, err, http_code, callback)
     end)
