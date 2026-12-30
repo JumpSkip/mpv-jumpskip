@@ -389,6 +389,11 @@ local MEDIA_EXTENSIONS = {
     ogg=true, opus=true, wav=true, m4a=true, aac=true, iso=true,
 }
 
+local AUDIO_EXTENSIONS = {
+    mp3=true, flac=true, ogg=true, opus=true, wav=true, m4a=true, aac=true,
+    mka=true, m4b=true, oga=true, wma=true, aiff=true, ape=true, wv=true,
+}
+
 local function strip_media_extension(s)
     local ext = s:match('%.([%w]+)$')
     if ext and MEDIA_EXTENSIONS[ext:lower()] then return s:sub(1, -#ext - 2) end
@@ -3321,6 +3326,14 @@ function playlist_prefetch.sync_options()
     end
 end
 
+-- Cover art counts as a video track in mpv, so it has to be excluded.
+local function has_video_track()
+    for _, track in ipairs(mp.get_property_native('track-list') or {}) do
+        if track.type == 'video' and not track.albumart and not track.image then return true end
+    end
+    return false
+end
+
 local function query_segments_pipeline(job, allow_cached)
     if not job then
         playlist_prefetch.stop()
@@ -3388,6 +3401,11 @@ local function query_segments_pipeline(job, allow_cached)
         playlist_prefetch.schedule()
     end
     if #providers == 0 and not separate_anime_priority then finish({}); return end
+    if not job and not has_video_track() then
+        log_debug('No video track; skipping online lookup')
+        finish({})
+        return
+    end
     local function resolved(id_found)
         if not is_current() then return end
         id_resolved = id_found
@@ -4058,7 +4076,8 @@ function playlist_prefetch.schedule()
             local entry = entries[index]
             local path = entry.filename
             local key = playlist_prefetch.key(path)
-            if key and is_directory_allowed(path, context) then
+            local extension = path and media_basename(path):lower():match('%.(%w+)$')
+            if key and not AUDIO_EXTENSIONS[extension or ''] and is_directory_allowed(path, context) then
                 local info = TitleParser.extract_media_metadata(path, path, entry.title or '', {})
                 local signature = playlist_prefetch.signature(info)
                 local cached = playlist_prefetch.cache[key .. '\0' .. signature]
