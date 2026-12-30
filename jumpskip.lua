@@ -1066,23 +1066,47 @@ local function normalize_chapter_title(title)
     return normalized:match("^%s*(.-)%s*$") or ""
 end
 
-local function chapter_matches_keywords(chapter_title, keywords)
-    if not chapter_title or #chapter_title == 0 then return false end
+-- Returns where the first matching keyword starts in the title.
+local function chapter_keyword_position(chapter_title, keywords)
+    if not chapter_title or #chapter_title == 0 then return nil end
     local normalized = normalize_chapter_title(chapter_title)
+    local first
     for _, kw in ipairs(keywords) do
         local keyword = normalize_chapter_title(kw)
         if #keyword > 0 then
+            local position
             if #keyword <= 3 then
                 if normalized == keyword or (normalized:sub(1, #keyword) == keyword
                     and normalized:sub(#keyword + 1):match("^ ?%d+$")) then
-                    return true
+                    position = 1
                 end
-            elseif (" " .. normalized .. " "):find(" " .. keyword .. " ", 1, true) then
-                return true
+            else
+                position = (" " .. normalized .. " "):find(" " .. keyword .. " ", 1, true)
             end
+            if position and (not first or position < first) then first = position end
         end
     end
+    return first
+end
+
+-- "Opening Scene" or "Post-Credits Scene" name content, not a segment to skip.
+local function is_scene_title(title)
+    local normalized = ' ' .. normalize_chapter_title(title) .. ' '
+    for _, term in ipairs({'scene', 'post credits', 'mid credits', 'after credits'}) do
+        if normalized:find(' ' .. term .. ' ', 1, true) then return true end
+    end
     return false
+end
+
+-- The first keyword decides: "Opening Credits" is an intro, "Ending Theme" is an outro.
+local function chapter_category(title, keyword_lists)
+    if is_scene_title(title) then return nil end
+    local category, first
+    for _, cat in ipairs({'recap', 'preview', 'intro', 'outro'}) do
+        local position = chapter_keyword_position(title, keyword_lists[cat])
+        if position and (not first or position < first) then category, first = cat, position end
+    end
+    return category
 end
 
 local function check_overlap(chapter_start, chapter_end, existing_segments, threshold)
@@ -1148,32 +1172,25 @@ local function detect_chapter_segments(chapters, duration, existing_segments, me
         local end_time = (i < #sorted_chapters) and sorted_chapters[i + 1].time or duration
         local chapter_duration = end_time - start_time
 
-        local matched = false
-        for cat, keywords in pairs(keyword_lists) do
-            if category_enabled[cat] and chapter_matches_keywords(ch.title, keywords) then
-                matched = true
-                if chapter_duration < min_dur or chapter_duration > max_dur then
-                    log_debug("chapter-skip: '%s' matches %s but ignored (dur %.1fs out of bounds)", ch.title, cat, chapter_duration)
-                    break
-                end
-                local overlaps, ratio = check_overlap(start_time, end_time, existing_segments)
-                if overlaps then
-                    log_debug("chapter-skip: '%s' matches %s but overlaps provider (%.0f%%)", ch.title, cat, ratio * 100)
-                else
-                    local label = cat:gsub("^%l", string.upper)
-                    if cat == "outro" and media_info and not media_info.is_tv then
-                        label = "Credits"
-                    end
-                    local segment = make_segment(cat, label, start_time, end_time, "Chapters", duration)
-                    if segment then table.insert(detected, segment) end
-                    log_info("Detected %s segment from chapter: '%s' at %.2fs-%.2fs",
-                        cat, ch.title, start_time, end_time)
-                end
-                break
-            end
-        end
-        if not matched then
+        local cat = chapter_category(ch.title, keyword_lists)
+        if not cat or not category_enabled[cat] then
             log_debug("chapter-skip: no match for '%s'", ch.title)
+        elseif chapter_duration < min_dur or chapter_duration > max_dur then
+            log_debug("chapter-skip: '%s' matches %s but ignored (dur %.1fs out of bounds)", ch.title, cat, chapter_duration)
+        else
+            local overlaps, ratio = check_overlap(start_time, end_time, existing_segments)
+            if overlaps then
+                log_debug("chapter-skip: '%s' matches %s but overlaps provider (%.0f%%)", ch.title, cat, ratio * 100)
+            else
+                local label = cat:gsub("^%l", string.upper)
+                if cat == "outro" and media_info and not media_info.is_tv then
+                    label = "Credits"
+                end
+                local segment = make_segment(cat, label, start_time, end_time, "Chapters", duration)
+                if segment then table.insert(detected, segment) end
+                log_info("Detected %s segment from chapter: '%s' at %.2fs-%.2fs",
+                    cat, ch.title, start_time, end_time)
+            end
         end
     end
 
