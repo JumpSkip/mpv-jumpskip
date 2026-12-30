@@ -80,6 +80,7 @@ local user_opts = {
     skipdb_api_key       = "",
     tmdb_api_key         = "",
     request_timeout      = 8,
+    audio_extensions     = "mp3,m4a,flac,ogg,oga,opus,wav,aac,wma,aiff,aif,ape,wv,mka,m4b,mid,midi,amr,au,caf,dts,ac3",
     keybind              = "Tab",
     toggle_keybind       = "Ctrl+j",
     provider_keybind     = "Ctrl+p",
@@ -219,6 +220,17 @@ local function finite_number(value)
     return type(value) == 'number' and value == value and value > -math.huge and value < math.huge
 end
 
+local audio_extension_set = {}
+
+local function parse_audio_extensions(value)
+    local set = {}
+    for token in string.gmatch(tostring(value or ''), '([^,]+)') do
+        local ext = token:match('^%s*(.-)%s*$'):lower():gsub('^%.', '')
+        if #ext > 0 then set[ext] = true end
+    end
+    return set
+end
+
 local function validate_options()
     autoskip_type_set     = {}
     autoskip_types_active = false
@@ -257,6 +269,7 @@ local function validate_options()
     local tolerance = tonumber(user_opts.aniskip_duration_tolerance)
     if not tolerance or tolerance ~= tolerance or tolerance < 0 or tolerance == math.huge then tolerance = 15 end
     user_opts.aniskip_duration_tolerance = tolerance
+    audio_extension_set = parse_audio_extensions(user_opts.audio_extensions)
     for key, default in pairs(default_opts) do
         if type(default) == 'number' and not finite_number(user_opts[key]) then
             log_warn('Invalid numeric option %s; using %s', key, tostring(default))
@@ -408,6 +421,13 @@ local function media_basename(s, url_context)
         s = s:gsub('%%(%x%x)', function(hex) return string.char(tonumber(hex, 16)) end)
     end
     return s:gsub('%c', ' ')
+end
+
+local function is_audio_only_path(path)
+    if not path or path == '' then return false end
+    local base = media_basename(path, is_url(path)):lower()
+    local ext = base:match('%.([%w]+)$')
+    return ext ~= nil and audio_extension_set[ext] == true
 end
 
 local RELEASE_PATTERNS = {
@@ -3516,6 +3536,11 @@ local function query_segments_pipeline(job, allow_cached)
         check_playback_position(mp.get_property_number('time-pos'))
     end
     if #providers == 0 and not separate_anime_priority then finish({}); return end
+    if not job and is_audio_only_path(state.path) then
+        log_debug('Audio-only file extension; skipping online lookup')
+        finish({})
+        return
+    end
     local function resolved(id_found)
         if not is_current() then return end
         id_resolved = id_found
@@ -4193,7 +4218,7 @@ function playlist_prefetch.schedule()
             local entry = entries[index]
             local path = entry.filename
             local key = playlist_prefetch.key(path)
-            if key and is_directory_allowed(path, context) then
+            if key and not is_audio_only_path(path) and is_directory_allowed(path, context) then
                 local info = TitleParser.extract_media_metadata(path, path, entry.title or '', {})
                 local signature = playlist_prefetch.signature(info)
                 local cached = playlist_prefetch.cache[key .. '\0' .. signature]

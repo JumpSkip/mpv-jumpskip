@@ -136,6 +136,10 @@ skip_button_timeout=3
 # Minimum segment duration to consider valid:
 min_segment_duration=3.0
 
+# Audio-only file extensions (comma-separated): online lookups are skipped for
+# these files (chapter-based skipping still works). Add or remove extensions as needed.
+audio_extensions=mp3,m4a,flac,ogg,oga,opus,wav,aac,wma,aiff,aif,ape,wv,mka,m4b,mid,midi,amr,au,caf,dts,ac3
+
 # Keyboard shortcuts:
 # Toggle script on/off
 toggle_keybind=Ctrl+j
