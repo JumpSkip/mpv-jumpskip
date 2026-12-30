@@ -3700,12 +3700,19 @@ check_playback_position = function(current_time)
                 if user_opts.auto_skip_countdown > 0 then
                     state.auto_skip_target_time = mp.get_time() + user_opts.auto_skip_countdown
                     if state.auto_skip_timer then state.auto_skip_timer:kill() end
+                    local last_tick = mp.get_time()
                     state.auto_skip_timer = mp.add_periodic_timer(0.25, function()
                         if not state.active_segment then
                             if state.auto_skip_timer then state.auto_skip_timer:kill() end
                             return
                         end
-                        if mp.get_time() >= state.auto_skip_target_time then
+                        local now = mp.get_time()
+                        -- Hold the countdown while playback is paused or buffering.
+                        if mp.get_property_bool('core-idle') and not mp.get_property_bool('eof-reached') then
+                            state.auto_skip_target_time = state.auto_skip_target_time + now - last_tick
+                        end
+                        last_tick = now
+                        if now >= state.auto_skip_target_time then
                             if state.auto_skip_timer then state.auto_skip_timer:kill() end
                             state.auto_skip_timer       = nil
                             state.auto_skip_target_time = nil
