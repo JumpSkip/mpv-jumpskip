@@ -1713,9 +1713,8 @@ local function query_introdb(media_info, current_file_id, callback, context)
         if user_opts.skip_outro then
             add_segment(data.outro, "outro", is_movie and "Credits" or "Outro")
         end
-        if user_opts.skip_post_credits then
-            add_segment(data.post_credits, "post_credits", "Post-Credits")
-        end
+        -- Kept even with skip_post_credits=no, so that a credits skip can stop before the scene.
+        add_segment(data.post_credits, "post_credits", "Post-Credits")
 
         log_request(context, 'info', "IntroDB returned %d segment(s)", #normalized)
         callback(true, normalized, nil)
@@ -2983,6 +2982,32 @@ local function fill_outro_end_gap(segments, duration)
     end
 end
 
+local function split_outro_at_scenes(segments, scenes)
+    table.sort(scenes, function(a, b) return a.start_sec < b.start_sec end)
+    local result = {}
+    for _, seg in ipairs(segments) do
+        if seg.type == 'outro' then
+            local start_sec, split = seg.start_sec, false
+            local function add_part(end_sec)
+                if end_sec - start_sec < user_opts.min_segment_duration then return end
+                local part = copy_table(seg)
+                part.start_sec, part.end_sec = start_sec, end_sec
+                result[#result + 1] = part
+            end
+            for _, scene in ipairs(scenes) do
+                if scene.start_sec < seg.end_sec and scene.end_sec > start_sec then
+                    add_part(scene.start_sec)
+                    start_sec, split = scene.end_sec, true
+                end
+            end
+            if split then add_part(seg.end_sec) else result[#result + 1] = seg end
+        else
+            result[#result + 1] = seg
+        end
+    end
+    return result
+end
+
 local function segment_marker_enabled(seg_type)
     if not user_opts.show_colored_segments then return false end
     local per_type = user_opts["show_colored_" .. tostring(seg_type) .. "_segments"]
@@ -3365,11 +3390,15 @@ local function query_segments_pipeline(job, allow_cached)
             playlist_prefetch.schedule()
             return
         end
-        local final_segs = {}
+        local final_segs, scenes = {}, {}
         for _, result in ipairs(results) do
-            if result.ok and #result.segs > 0 then
-                final_segs = merge_segment_lists(final_segs, result.segs)
-                if not user_opts.merge_providers then break end
+            local segs = {}
+            for _, seg in ipairs(result.ok and result.segs or {}) do
+                local list = seg.type == 'post_credits' and not user_opts.skip_post_credits and scenes or segs
+                list[#list + 1] = seg
+            end
+            if #segs > 0 and (user_opts.merge_providers or #final_segs == 0) then
+                final_segs = merge_segment_lists(final_segs, segs)
             end
         end
         if user_opts.chapter_skip_enabled then
@@ -3378,6 +3407,10 @@ local function query_segments_pipeline(job, allow_cached)
             for _, segment in ipairs(derived) do final_segs[#final_segs + 1] = segment end
         end
         fill_outro_end_gap(final_segs, state.duration)
+        for _, seg in ipairs(final_segs) do
+            if seg.type == 'post_credits' then scenes[#scenes + 1] = seg end
+        end
+        final_segs = split_outro_at_scenes(final_segs, scenes)
         table.sort(final_segs, function(a, b) return a.start_sec < b.start_sec end)
         state.media_info, state.segments = media_info, final_segs
         state.segments_loaded, state.query_in_progress = true, false
