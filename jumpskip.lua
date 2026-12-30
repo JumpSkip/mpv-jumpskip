@@ -1282,6 +1282,9 @@ local function redact_http_secrets(value)
     end)
 end
 
+-- Response files of unfinished requests, removed on shutdown because callbacks no longer run then.
+local response_files = {}
+
 local function async_http_request(method, url, headers, data, timeout_sec, callback, context)
     if context and context.cancelled then return end
     local json_data
@@ -1295,6 +1298,7 @@ local function async_http_request(method, url, headers, data, timeout_sec, callb
         callback(false, nil, 'Could not create HTTP response file', 0)
         return
     end
+    response_files[body_file] = true
     local body_limit = 32 * 1024 * 1024
     local args = {
         'curl', '-s', '-S', '--max-time', tostring(timeout_sec or user_opts.request_timeout),
@@ -1317,6 +1321,7 @@ local function async_http_request(method, url, headers, data, timeout_sec, callb
     local function completed(success, res, err)
         if completed_once then return end
         completed_once = true
+        response_files[body_file] = nil
         if context and request_id then context.requests[request_id] = nil end
         local code = tonumber(res and res.stdout and res.stdout:match('(%d%d%d)%s*$')) or 0
         if context and context.cancelled then
@@ -1361,6 +1366,7 @@ local function async_http_request(method, url, headers, data, timeout_sec, callb
     }, completed)
     request_id = launched_id
     if not ok or not request_id then
+        response_files[body_file] = nil
         os.remove(body_file)
         if completed_once then
             if not ok then error(request_id) end
@@ -4175,6 +4181,7 @@ end)
 mp.register_event("shutdown", function()
     playlist_prefetch.stop()
     cancel_requests(state.query_context)
+    for body_file in pairs(response_files) do os.remove(body_file) end
 end)
 
 load_configuration()
