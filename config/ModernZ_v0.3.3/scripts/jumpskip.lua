@@ -3269,7 +3269,7 @@ local function publish_marker_ranges(published, force)
     end
 end
 
-local function publish_segments(segments)
+local function publish_segments(segments, early)
     local published = {}
     for _, seg in ipairs(segments) do
         if segment_marker_enabled(seg.type) then
@@ -3281,7 +3281,8 @@ local function publish_segments(segments)
         end
     end
     publish_marker_ranges(published)
-    if user_opts.mark_chapters then
+    -- Chapters can still change while providers are pending, so they are only marked with the final list.
+    if user_opts.mark_chapters and not early then
 
         if state.base_chapter_list == nil then
             state.base_chapter_list = mp.get_property_native("chapter-list") or {}
@@ -3453,6 +3454,9 @@ local function query_segments_pipeline(job, allow_cached)
             playlist_prefetch.cache[key] = {path_key=path_key, signature=signature, media_info=copy_table(media_info),
                 results=copy_table(results), duration=context.duration,
                 id_found=id_resolved or media_info.anime ~= nil, general_resolved=id_resolved}
+            for _, result in ipairs(playlist_prefetch.cache[key].results) do
+                for _, seg in ipairs(result.segs) do seg.skipped = false end
+            end
         end
         if job then
             playlist_prefetch.active = nil
@@ -3488,6 +3492,28 @@ local function query_segments_pipeline(job, allow_cached)
         publish_segments(final_segs)
         check_playback_position(mp.get_property_number('time-pos'))
         playlist_prefetch.schedule()
+    end
+    -- Intros and recaps start early, so show them without waiting for lower-priority providers,
+    -- which cannot replace a segment type that is already found.
+    local function show_early(results)
+        if job or finished then return end
+        local segs = {}
+        for idx = 1, #providers do
+            local result = results[idx]
+            if not result then break end
+            if #result.segs > 0 then
+                segs = merge_segment_lists(segs, result.segs)
+                if not user_opts.merge_providers then break end
+            end
+        end
+        local early = {}
+        for _, seg in ipairs(segs) do
+            if seg.type == 'intro' or seg.type == 'recap' then early[#early + 1] = seg end
+        end
+        if #early == 0 or same_entries(early, state.segments, {'type', 'start_sec', 'end_sec'}) then return end
+        state.segments, state.segments_loaded = early, true
+        publish_segments(early, true)
+        check_playback_position(mp.get_property_number('time-pos'))
     end
     if #providers == 0 and not separate_anime_priority then finish({}); return end
     local function resolved(id_found)
@@ -3530,7 +3556,7 @@ local function query_segments_pipeline(job, allow_cached)
                 results[idx] = {name=name, ok=ok, segs=ok and segs and filter_provider_segments(segs, context, media_info) or {},
                     err=err, duration=response_duration}
                 pending = pending - 1
-                if pending == 0 then finish(results) end
+                if pending == 0 then finish(results) else show_early(results) end
             end
             local query = provider_fns[name]
             local duration_matches = result and (name == 'introdb' or cached_duration == context.duration)
