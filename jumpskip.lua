@@ -3240,6 +3240,14 @@ local function provider_segment_allowed(provider, seg_type, context)
     return enabled == true
 end
 
+-- Crowdsourced entries are sometimes filed under the wrong type, such as an intro in the final minutes.
+-- The credits limit is below half so that the first episode's credits in a double-episode file still count.
+local function misplaced_segment(seg, duration)
+    if not finite_number(duration) or duration < 300 then return false end
+    if seg.type == 'intro' or seg.type == 'recap' then return seg.start_sec > duration * 0.5 end
+    return seg.start_sec < duration * 0.4
+end
+
 local function filter_provider_segments(segs, context)
     local filtered = {}
     local duration = context and context.duration
@@ -3250,6 +3258,9 @@ local function filter_provider_segments(segs, context)
         valid = valid and end_sec ~= nil
         if not valid then
             log_request(context, 'debug', 'Dropping invalid or out-of-file cached/provider range')
+        elseif misplaced_segment(seg, duration) then
+            log_request(context, 'info', 'Dropping %s segment from %s: implausible position (%s)',
+                tostring(seg.type), tostring(seg.provider), format_hms(seg.start_sec))
         elseif provider_segment_allowed(seg.provider, seg.type, context) then
             if end_sec ~= seg.end_sec then
                 seg = copy_table(seg)
