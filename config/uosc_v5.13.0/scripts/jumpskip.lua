@@ -1066,23 +1066,47 @@ local function normalize_chapter_title(title)
     return normalized:match("^%s*(.-)%s*$") or ""
 end
 
-local function chapter_matches_keywords(chapter_title, keywords)
-    if not chapter_title or #chapter_title == 0 then return false end
+-- Returns where the first matching keyword starts in the title.
+local function chapter_keyword_position(chapter_title, keywords)
+    if not chapter_title or #chapter_title == 0 then return nil end
     local normalized = normalize_chapter_title(chapter_title)
+    local first
     for _, kw in ipairs(keywords) do
         local keyword = normalize_chapter_title(kw)
         if #keyword > 0 then
+            local position
             if #keyword <= 3 then
                 if normalized == keyword or (normalized:sub(1, #keyword) == keyword
                     and normalized:sub(#keyword + 1):match("^ ?%d+$")) then
-                    return true
+                    position = 1
                 end
-            elseif (" " .. normalized .. " "):find(" " .. keyword .. " ", 1, true) then
-                return true
+            else
+                position = (" " .. normalized .. " "):find(" " .. keyword .. " ", 1, true)
             end
+            if position and (not first or position < first) then first = position end
         end
     end
+    return first
+end
+
+-- "Opening Scene" or "Post-Credits Scene" name content, not a segment to skip.
+local function is_scene_title(title)
+    local normalized = ' ' .. normalize_chapter_title(title) .. ' '
+    for _, term in ipairs({'scene', 'post credits', 'mid credits', 'after credits'}) do
+        if normalized:find(' ' .. term .. ' ', 1, true) then return true end
+    end
     return false
+end
+
+-- The first keyword decides: "Opening Credits" is an intro, "Ending Theme" is an outro.
+local function chapter_category(title, keyword_lists)
+    if is_scene_title(title) then return nil end
+    local category, first
+    for _, cat in ipairs({'recap', 'preview', 'intro', 'outro'}) do
+        local position = chapter_keyword_position(title, keyword_lists[cat])
+        if position and (not first or position < first) then category, first = cat, position end
+    end
+    return category
 end
 
 local function check_overlap(chapter_start, chapter_end, existing_segments, threshold)
@@ -1148,32 +1172,25 @@ local function detect_chapter_segments(chapters, duration, existing_segments, me
         local end_time = (i < #sorted_chapters) and sorted_chapters[i + 1].time or duration
         local chapter_duration = end_time - start_time
 
-        local matched = false
-        for cat, keywords in pairs(keyword_lists) do
-            if category_enabled[cat] and chapter_matches_keywords(ch.title, keywords) then
-                matched = true
-                if chapter_duration < min_dur or chapter_duration > max_dur then
-                    log_debug("chapter-skip: '%s' matches %s but ignored (dur %.1fs out of bounds)", ch.title, cat, chapter_duration)
-                    break
-                end
-                local overlaps, ratio = check_overlap(start_time, end_time, existing_segments)
-                if overlaps then
-                    log_debug("chapter-skip: '%s' matches %s but overlaps provider (%.0f%%)", ch.title, cat, ratio * 100)
-                else
-                    local label = cat:gsub("^%l", string.upper)
-                    if cat == "outro" and media_info and not media_info.is_tv then
-                        label = "Credits"
-                    end
-                    local segment = make_segment(cat, label, start_time, end_time, "Chapters", duration)
-                    if segment then table.insert(detected, segment) end
-                    log_info("Detected %s segment from chapter: '%s' at %.2fs-%.2fs",
-                        cat, ch.title, start_time, end_time)
-                end
-                break
-            end
-        end
-        if not matched then
+        local cat = chapter_category(ch.title, keyword_lists)
+        if not cat or not category_enabled[cat] then
             log_debug("chapter-skip: no match for '%s'", ch.title)
+        elseif chapter_duration < min_dur or chapter_duration > max_dur then
+            log_debug("chapter-skip: '%s' matches %s but ignored (dur %.1fs out of bounds)", ch.title, cat, chapter_duration)
+        else
+            local overlaps, ratio = check_overlap(start_time, end_time, existing_segments)
+            if overlaps then
+                log_debug("chapter-skip: '%s' matches %s but overlaps provider (%.0f%%)", ch.title, cat, ratio * 100)
+            else
+                local label = cat:gsub("^%l", string.upper)
+                if cat == "outro" and media_info and not media_info.is_tv then
+                    label = "Credits"
+                end
+                local segment = make_segment(cat, label, start_time, end_time, "Chapters", duration)
+                if segment then table.insert(detected, segment) end
+                log_info("Detected %s segment from chapter: '%s' at %.2fs-%.2fs",
+                    cat, ch.title, start_time, end_time)
+            end
         end
     end
 
@@ -1282,6 +1299,9 @@ local function redact_http_secrets(value)
     end)
 end
 
+-- Response files of unfinished requests, removed on shutdown because callbacks no longer run then.
+local response_files = {}
+
 local function async_http_request(method, url, headers, data, timeout_sec, callback, context)
     if context and context.cancelled then return end
     local json_data
@@ -1295,6 +1315,7 @@ local function async_http_request(method, url, headers, data, timeout_sec, callb
         callback(false, nil, 'Could not create HTTP response file', 0)
         return
     end
+    response_files[body_file] = true
     local body_limit = 32 * 1024 * 1024
     local args = {
         'curl', '-s', '-S', '--max-time', tostring(timeout_sec or user_opts.request_timeout),
@@ -1317,6 +1338,7 @@ local function async_http_request(method, url, headers, data, timeout_sec, callb
     local function completed(success, res, err)
         if completed_once then return end
         completed_once = true
+        response_files[body_file] = nil
         if context and request_id then context.requests[request_id] = nil end
         local code = tonumber(res and res.stdout and res.stdout:match('(%d%d%d)%s*$')) or 0
         if context and context.cancelled then
@@ -1361,6 +1383,7 @@ local function async_http_request(method, url, headers, data, timeout_sec, callb
     }, completed)
     request_id = launched_id
     if not ok or not request_id then
+        response_files[body_file] = nil
         os.remove(body_file)
         if completed_once then
             if not ok then error(request_id) end
@@ -1580,6 +1603,13 @@ local function resolve_title_to_imdb(media_info, current_file_id, callback, cont
     search_tmdb()
 end
 
+-- Providers answer with their closest release, which can be another cut of the film.
+local RELEASE_DURATION_TOLERANCE = 300
+
+local function is_other_cut(difference_ms)
+    return finite_number(difference_ms) and math.abs(difference_ms) > RELEASE_DURATION_TOLERANCE * 1000
+end
+
 local function query_theintrodb(media_info, current_file_id, callback, context)
     local duration = context and context.duration or state.duration
     if not media_info.tvdb_id and not media_info.tmdb_id and not media_info.imdb_id then
@@ -1606,6 +1636,7 @@ local function query_theintrodb(media_info, current_file_id, callback, context)
     end
     if duration and duration > 0 then
         table.insert(params, "duration_ms=" .. tostring(round(duration * 1000)))
+        table.insert(params, "details=true")
     end
 
     local url     = "https://api.theintrodb.org/v4/media?" .. table.concat(params, "&")
@@ -1624,6 +1655,13 @@ local function query_theintrodb(media_info, current_file_id, callback, context)
         end
         if data.error then
             callback(false, nil, "TheIntroDB API error: " .. tostring(data.error))
+            return
+        end
+        if duration and duration > 0 and finite_number(data.group_duration_ms)
+            and is_other_cut(data.group_duration_ms - duration * 1000) then
+            log_request(context, 'info', "TheIntroDB only has times for a %s release; ignoring them",
+                format_hms(data.group_duration_ms / 1000))
+            callback(true, {}, nil)
             return
         end
 
@@ -1713,9 +1751,8 @@ local function query_introdb(media_info, current_file_id, callback, context)
         if user_opts.skip_outro then
             add_segment(data.outro, "outro", is_movie and "Credits" or "Outro")
         end
-        if user_opts.skip_post_credits then
-            add_segment(data.post_credits, "post_credits", "Post-Credits")
-        end
+        -- Kept even with skip_post_credits=no, so that a credits skip can stop before the scene.
+        add_segment(data.post_credits, "post_credits", "Post-Credits")
 
         log_request(context, 'info', "IntroDB returned %d segment(s)", #normalized)
         callback(true, normalized, nil)
@@ -1767,6 +1804,10 @@ local function query_skipdb(media_info, current_file_id, callback, context)
         local function add_segment(item, seg_type, label)
             if not item or type(item) ~= "table" then return end
             if item.start_ms == 0 and item.end_ms == 0 then return end
+            if item.match == 'out-of-range' and is_other_cut(item.offset_ms) then
+                log_request(context, 'info', "SkipDB only has %s times for another release; ignoring them", seg_type)
+                return
+            end
             local s_sec = segment_time(nil, item.start_ms, 0)
             local e_sec = segment_time(nil, item.end_ms)
             local segment = make_segment(seg_type, label, s_sec, e_sec, "SkipDB", duration)
@@ -2992,6 +3033,32 @@ local function fill_outro_end_gap(segments, duration)
     end
 end
 
+local function split_outro_at_scenes(segments, scenes)
+    table.sort(scenes, function(a, b) return a.start_sec < b.start_sec end)
+    local result = {}
+    for _, seg in ipairs(segments) do
+        if seg.type == 'outro' then
+            local start_sec, split = seg.start_sec, false
+            local function add_part(end_sec)
+                if end_sec - start_sec < user_opts.min_segment_duration then return end
+                local part = copy_table(seg)
+                part.start_sec, part.end_sec = start_sec, end_sec
+                result[#result + 1] = part
+            end
+            for _, scene in ipairs(scenes) do
+                if scene.start_sec < seg.end_sec and scene.end_sec > start_sec then
+                    add_part(scene.start_sec)
+                    start_sec, split = scene.end_sec, true
+                end
+            end
+            if split then add_part(seg.end_sec) else result[#result + 1] = seg end
+        else
+            result[#result + 1] = seg
+        end
+    end
+    return result
+end
+
 local function segment_marker_enabled(seg_type)
     if not user_opts.show_colored_segments then return false end
     local per_type = user_opts["show_colored_" .. tostring(seg_type) .. "_segments"]
@@ -3249,6 +3316,14 @@ local function provider_segment_allowed(provider, seg_type, context)
     return enabled == true
 end
 
+-- Crowdsourced entries are sometimes filed under the wrong type, such as an intro in the final minutes.
+-- The credits limit is below half so that the first episode's credits in a double-episode file still count.
+local function misplaced_segment(seg, duration)
+    if not finite_number(duration) or duration < 300 then return false end
+    if seg.type == 'intro' or seg.type == 'recap' then return seg.start_sec > duration * 0.5 end
+    return seg.start_sec < duration * 0.4
+end
+
 local function filter_provider_segments(segs, context)
     local filtered = {}
     local duration = context and context.duration
@@ -3259,6 +3334,9 @@ local function filter_provider_segments(segs, context)
         valid = valid and end_sec ~= nil
         if not valid then
             log_request(context, 'debug', 'Dropping invalid or out-of-file cached/provider range')
+        elseif misplaced_segment(seg, duration) then
+            log_request(context, 'info', 'Dropping %s segment from %s: implausible position (%s)',
+                tostring(seg.type), tostring(seg.provider), format_hms(seg.start_sec))
         elseif provider_segment_allowed(seg.provider, seg.type, context) then
             if end_sec ~= seg.end_sec then
                 seg = copy_table(seg)
@@ -3374,11 +3452,15 @@ local function query_segments_pipeline(job, allow_cached)
             playlist_prefetch.schedule()
             return
         end
-        local final_segs = {}
+        local final_segs, scenes = {}, {}
         for _, result in ipairs(results) do
-            if result.ok and #result.segs > 0 then
-                final_segs = merge_segment_lists(final_segs, result.segs)
-                if not user_opts.merge_providers then break end
+            local segs = {}
+            for _, seg in ipairs(result.ok and result.segs or {}) do
+                local list = seg.type == 'post_credits' and not user_opts.skip_post_credits and scenes or segs
+                list[#list + 1] = seg
+            end
+            if #segs > 0 and (user_opts.merge_providers or #final_segs == 0) then
+                final_segs = merge_segment_lists(final_segs, segs)
             end
         end
         if user_opts.chapter_skip_enabled then
@@ -3387,6 +3469,10 @@ local function query_segments_pipeline(job, allow_cached)
             for _, segment in ipairs(derived) do final_segs[#final_segs + 1] = segment end
         end
         fill_outro_end_gap(final_segs, state.duration)
+        for _, seg in ipairs(final_segs) do
+            if seg.type == 'post_credits' then scenes[#scenes + 1] = seg end
+        end
+        final_segs = split_outro_at_scenes(final_segs, scenes)
         table.sort(final_segs, function(a, b) return a.start_sec < b.start_sec end)
         state.media_info, state.segments = media_info, final_segs
         state.segments_loaded, state.query_in_progress = true, false
@@ -3709,12 +3795,19 @@ check_playback_position = function(current_time)
                 if user_opts.auto_skip_countdown > 0 then
                     state.auto_skip_target_time = mp.get_time() + user_opts.auto_skip_countdown
                     if state.auto_skip_timer then state.auto_skip_timer:kill() end
+                    local last_tick = mp.get_time()
                     state.auto_skip_timer = mp.add_periodic_timer(0.25, function()
                         if not state.active_segment then
                             if state.auto_skip_timer then state.auto_skip_timer:kill() end
                             return
                         end
-                        if mp.get_time() >= state.auto_skip_target_time then
+                        local now = mp.get_time()
+                        -- Hold the countdown while playback is paused or buffering.
+                        if mp.get_property_bool('core-idle') and not mp.get_property_bool('eof-reached') then
+                            state.auto_skip_target_time = state.auto_skip_target_time + now - last_tick
+                        end
+                        last_tick = now
+                        if now >= state.auto_skip_target_time then
                             if state.auto_skip_timer then state.auto_skip_timer:kill() end
                             state.auto_skip_timer       = nil
                             state.auto_skip_target_time = nil
@@ -4184,6 +4277,7 @@ end)
 mp.register_event("shutdown", function()
     playlist_prefetch.stop()
     cancel_requests(state.query_context)
+    for body_file in pairs(response_files) do os.remove(body_file) end
 end)
 
 load_configuration()
