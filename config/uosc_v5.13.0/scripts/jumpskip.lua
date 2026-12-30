@@ -572,11 +572,12 @@ function TitleParser.parse_season_episode(str)
     if tail:match('^v%d+') then tail = tail:gsub('^v%d+', '') end
     local episode_ambiguous = tail:match('^%.%d') ~= nil or tail:match('^e%d') ~= nil
         or tail:match('^%s*[%-%+]%s*e?%d') ~= nil
+    local combined_episode = tail:match('^e%d') ~= nil or tail:match('^%s*[%-%+]%s*e?%d') ~= nil
     if tail:match('^[%w]') and not tail:match('^e%d+') then return nil, nil, nil, false end
     if tonumber(episode) > 9999 then return nil, nil, nil, false end
     local prefix = str:sub(1, a - 1):gsub('[%s%._%-%[(:]+$', '')
     local title, year, title_with_year = parse_title_year(prefix)
-    return title, tonumber(season), tonumber(episode), missing, year, title_with_year, episode_ambiguous
+    return title, tonumber(season), tonumber(episode), missing, year, title_with_year, episode_ambiguous, combined_episode
 end
 
 function TitleParser.canonical_title(str)
@@ -917,10 +918,11 @@ function TitleParser.extract_media_metadata(path, filename, raw_media_title, met
         if not value or value == '' or value:match('^av://') or value:match('^lavfi:') then return nil end
         if basename or is_url(value) then value = media_basename(value, remote or is_url(value)) end
         if generic_media_name(value, remote) then return nil end
-        local title, season, episode, missing, year, full, episode_ambiguous = TitleParser.parse_season_episode(value)
+        local title, season, episode, missing, year, full, episode_ambiguous, combined_episode = TitleParser.parse_season_episode(value)
         if title ~= nil then
             return {title=title, season=season, episode=episode, season_missing=missing,
-                year=year, title_with_year=full, is_tv=true, year_ambiguous=false, anime_episode_ambiguous=episode_ambiguous}
+                year=year, title_with_year=full, is_tv=true, year_ambiguous=false, anime_episode_ambiguous=episode_ambiguous,
+                combined_episodes=combined_episode}
         end
         local ambiguous
         title, year, full, ambiguous = parse_title_year(value)
@@ -955,6 +957,7 @@ function TitleParser.extract_media_metadata(path, filename, raw_media_title, met
     if episode_info then
         info.season, info.episode, info.season_missing = episode_info.season, episode_info.episode, episode_info.season_missing
         info.anime_episode_ambiguous = episode_info.anime_episode_ambiguous
+        info.combined_episodes = episode_info.combined_episodes
         info.is_tv = true
     end
     if meta_season ~= nil then info.season, info.season_missing, info.is_tv = meta_season, false, true end
@@ -3318,15 +3321,19 @@ end
 
 -- Crowdsourced entries are sometimes filed under the wrong type, such as an intro in the final minutes.
 -- The credits limit is below half so that the first episode's credits in a double-episode file still count.
-local function misplaced_segment(seg, duration)
+-- Combined-episode files hold several episodes, so later episodes' intros can start past the halfway point.
+local function misplaced_segment(seg, duration, combined_episodes)
     if not finite_number(duration) or duration < 300 then return false end
-    if seg.type == 'intro' or seg.type == 'recap' then return seg.start_sec > duration * 0.5 end
+    if seg.type == 'intro' or seg.type == 'recap' then
+        return seg.start_sec > duration * (combined_episodes and 0.9 or 0.5)
+    end
     return seg.start_sec < duration * 0.4
 end
 
-local function filter_provider_segments(segs, context)
+local function filter_provider_segments(segs, context, media_info)
     local filtered = {}
     local duration = context and context.duration
+    local combined_episodes = media_info and media_info.combined_episodes == true
     for _, seg in ipairs(segs) do
         local valid = type(seg) == 'table' and finite_number(seg.start_sec) and finite_number(seg.end_sec)
             and seg.start_sec >= 0 and seg.end_sec > seg.start_sec
@@ -3334,7 +3341,7 @@ local function filter_provider_segments(segs, context)
         valid = valid and end_sec ~= nil
         if not valid then
             log_request(context, 'debug', 'Dropping invalid or out-of-file cached/provider range')
-        elseif misplaced_segment(seg, duration) then
+        elseif misplaced_segment(seg, duration, combined_episodes) then
             log_request(context, 'info', 'Dropping %s segment from %s: implausible position (%s)',
                 tostring(seg.type), tostring(seg.provider), format_hms(seg.start_sec))
         elseif provider_segment_allowed(seg.provider, seg.type, context) then
@@ -3386,7 +3393,7 @@ function playlist_prefetch.signature(info)
     for _, field in ipairs({'title', 'title_with_year', 'year', 'year_ambiguous',
         'is_tv', 'season', 'episode', 'season_missing', 'imdb_id', 'tmdb_id', 'tvdb_id',
         'mal_id', 'anilist_id', 'mal_episode', 'episode_numbering', 'source_season_missing',
-        'general_id_supplied', 'anime_episode_ambiguous'}) do
+        'general_id_supplied', 'anime_episode_ambiguous', 'combined_episodes'}) do
         values[#values + 1] = tostring(info[field])
     end
     return utils.format_json(values)
@@ -3520,7 +3527,7 @@ local function query_segments_pipeline(job, allow_cached)
                     ok, segs, err = true, copy_table(result.segs), nil
                     response_duration = cached_duration
                 end
-                results[idx] = {name=name, ok=ok, segs=ok and segs and filter_provider_segments(segs, context) or {},
+                results[idx] = {name=name, ok=ok, segs=ok and segs and filter_provider_segments(segs, context, media_info) or {},
                     err=err, duration=response_duration}
                 pending = pending - 1
                 if pending == 0 then finish(results) end
