@@ -1580,6 +1580,13 @@ local function resolve_title_to_imdb(media_info, current_file_id, callback, cont
     search_tmdb()
 end
 
+-- Providers answer with their closest release, which can be another cut of the film.
+local RELEASE_DURATION_TOLERANCE = 300
+
+local function is_other_cut(difference_ms)
+    return finite_number(difference_ms) and math.abs(difference_ms) > RELEASE_DURATION_TOLERANCE * 1000
+end
+
 local function query_theintrodb(media_info, current_file_id, callback, context)
     local duration = context and context.duration or state.duration
     if not media_info.tvdb_id and not media_info.tmdb_id and not media_info.imdb_id then
@@ -1606,6 +1613,7 @@ local function query_theintrodb(media_info, current_file_id, callback, context)
     end
     if duration and duration > 0 then
         table.insert(params, "duration_ms=" .. tostring(round(duration * 1000)))
+        table.insert(params, "details=true")
     end
 
     local url     = "https://api.theintrodb.org/v4/media?" .. table.concat(params, "&")
@@ -1624,6 +1632,13 @@ local function query_theintrodb(media_info, current_file_id, callback, context)
         end
         if data.error then
             callback(false, nil, "TheIntroDB API error: " .. tostring(data.error))
+            return
+        end
+        if duration and duration > 0 and finite_number(data.group_duration_ms)
+            and is_other_cut(data.group_duration_ms - duration * 1000) then
+            log_request(context, 'info', "TheIntroDB only has times for a %s release; ignoring them",
+                format_hms(data.group_duration_ms / 1000))
+            callback(true, {}, nil)
             return
         end
 
@@ -1767,6 +1782,10 @@ local function query_skipdb(media_info, current_file_id, callback, context)
         local function add_segment(item, seg_type, label)
             if not item or type(item) ~= "table" then return end
             if item.start_ms == 0 and item.end_ms == 0 then return end
+            if item.match == 'out-of-range' and is_other_cut(item.offset_ms) then
+                log_request(context, 'info', "SkipDB only has %s times for another release; ignoring them", seg_type)
+                return
+            end
             local s_sec = segment_time(nil, item.start_ms, 0)
             local e_sec = segment_time(nil, item.end_ms)
             local segment = make_segment(seg_type, label, s_sec, e_sec, "SkipDB", duration)
