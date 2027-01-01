@@ -887,6 +887,13 @@ local function generic_media_name(s, remote)
     return not has_title(base)
 end
 
+local function generic_folder(dir)
+    dir = dir:lower()
+    local generic = {downloads=true, desktop=true, documents=true, movies=true, videos=true, tv=true,
+        ['tv shows']=true, shows=true, series=true, anime=true, media=true}
+    return generic[dir:match('([^/]+)$')] or dir:match('^%a?:?/users/[^/]+$') or dir:match('^/home/[^/]+$')
+end
+
 local function integer(value, minimum)
     local n = tonumber(value)
     if n and n >= minimum and n <= 999999999 and n == math.floor(n) then return n end
@@ -1001,8 +1008,8 @@ function TitleParser.extract_media_metadata(path, filename, raw_media_title, met
             info.season, info.season_missing = tonumber(parent_season), false
         end
         if info.is_tv and not has_title(info.title) then
-            if parent_season then parent = dir:match('([^/]+)/[^/]+$') or '' end
-            local folder = parse_source(parent)
+            if parent_season then dir = dir:match('^(.*)/[^/]+$') or '' end
+            local folder = not generic_folder(dir) and parse_source(dir:match('([^/]+)$'))
             if folder then info.title, info.year, info.title_with_year = folder.title, folder.year, folder.title_with_year end
         end
     end
