@@ -1,6 +1,6 @@
 --[[
     mpv-skip-segment
-    version 2.6
+    version 2.7
     ================
     A Lua script for mpv that detects and skips segments (intros, recaps, outros/credits, previews,
     and movie end-credits/post-credits) using crowdsourced data from TheIntroDB (api.theintrodb.org),
