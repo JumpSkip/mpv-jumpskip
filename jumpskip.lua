@@ -3082,6 +3082,34 @@ local function split_outro_at_scenes(segments, scenes)
     return result
 end
 
+-- TheIntroDB leaves the end open for credits that run to the end of the file, so an earlier end means
+-- something follows them. The other providers often include it in their credits.
+local function add_scenes_after_credits(segments, results, scenes)
+    local credits = {}
+    for _, result in ipairs(results) do
+        for _, seg in ipairs(result.segs) do
+            if seg.type == 'outro' and seg.provider == 'TheIntroDB' then credits[#credits + 1] = seg end
+        end
+    end
+    for _, seg in ipairs(segments) do
+        if seg.type == 'outro' and (seg.provider == 'IntroDB' or seg.provider == 'SkipDB') then
+            local scene_start, scene_end = 0, seg.end_sec
+            for _, other in ipairs(credits) do
+                if math.abs(other.start_sec - seg.start_sec) <= 10 and other.end_sec - seg.start_sec >= 10 then
+                    scene_start = math.max(scene_start, other.end_sec)
+                end
+            end
+            for _, other in ipairs(credits) do
+                if other.start_sec > scene_start then scene_end = math.min(scene_end, other.start_sec) end
+            end
+            -- A shorter gap is usually just a production logo.
+            if scene_start > 0 and scene_end - scene_start >= 20 then
+                scenes[#scenes + 1] = {start_sec=scene_start, end_sec=scene_end}
+            end
+        end
+    end
+end
+
 local function segment_marker_enabled(seg_type)
     if not user_opts.show_colored_segments then return false end
     local per_type = user_opts["show_colored_" .. tostring(seg_type) .. "_segments"]
@@ -3503,6 +3531,7 @@ local function query_segments_pipeline(job, allow_cached)
         for _, seg in ipairs(final_segs) do
             if seg.type == 'post_credits' then scenes[#scenes + 1] = seg end
         end
+        if user_opts.merge_providers and #scenes == 0 then add_scenes_after_credits(final_segs, results, scenes) end
         final_segs = split_outro_at_scenes(final_segs, scenes)
         table.sort(final_segs, function(a, b) return a.start_sec < b.start_sec end)
         state.media_info, state.segments = media_info, final_segs
